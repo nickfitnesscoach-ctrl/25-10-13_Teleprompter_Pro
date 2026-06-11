@@ -10,6 +10,7 @@ import android.content.Intent
 import android.content.pm.PackageManager
 import android.content.res.Configuration
 import android.graphics.PixelFormat
+import android.hardware.display.DisplayManager
 import android.os.Build
 import android.os.Handler
 import android.os.IBinder
@@ -17,6 +18,7 @@ import android.os.Looper
 import android.text.Html
 import android.util.Log
 import android.view.Choreographer
+import android.view.Display
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -32,6 +34,7 @@ import android.widget.TextView
 import android.widget.Toast
 import android.graphics.Typeface
 import androidx.core.content.ContextCompat
+import androidx.core.view.doOnLayout
 import androidx.lifecycle.LifecycleService
 import androidx.lifecycle.lifecycleScope
 import com.teleprompter.app.R
@@ -250,15 +253,11 @@ class TeleprompterOverlayService : LifecycleService() {
      * Get current display rotation
      */
     private fun getDisplayRotation(): Int {
+        // Context.getDisplay() throws UnsupportedOperationException for non-visual
+        // contexts (like a Service), so query the default display via DisplayManager
         return try {
-            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-                // Use display from context for Android R+
-                display?.rotation ?: Surface.ROTATION_0
-            } else {
-                // Use deprecated API for older Android versions
-                @Suppress("DEPRECATION")
-                windowManager.defaultDisplay.rotation
-            }
+            val displayManager = getSystemService(DISPLAY_SERVICE) as DisplayManager
+            displayManager.getDisplay(Display.DEFAULT_DISPLAY)?.rotation ?: Surface.ROTATION_0
         } catch (e: Exception) {
             Log.e("TeleprompterService", "Error getting display rotation", e)
             Surface.ROTATION_0
@@ -347,15 +346,19 @@ class TeleprompterOverlayService : LifecycleService() {
             Html.fromHtml(htmlContent)
         }
 
-        // Restore scroll position after layout
+        // Restore scroll position after layout, re-applying the scroll padding
+        // the saved position was measured with
         scrollView?.post {
-            scrollView?.scrollTo(0, scrollPosition)
+            applyScrollPadding()
+            scrollView?.doOnLayout {
+                scrollView?.scrollTo(0, scrollPosition)
 
-            // Restore scrolling state
-            if (wasScrolling) {
-                startScrolling()
-                overlayView?.findViewById<ImageButton>(R.id.btnPlayPause)
-                    ?.setImageResource(R.drawable.ic_pause)
+                // Restore scrolling state
+                if (wasScrolling) {
+                    startScrolling()
+                    overlayView?.findViewById<ImageButton>(R.id.btnPlayPause)
+                        ?.setImageResource(R.drawable.ic_pause)
+                }
             }
         }
     }
@@ -1095,9 +1098,13 @@ class TeleprompterOverlayService : LifecycleService() {
     }
 
     /**
-     * Start auto-scrolling with the Choreographer ticker
+     * Add TOP and BOTTOM padding equal to the ScrollView height so text starts at the
+     * bottom and can scroll all the way to the top. Saved scroll positions are measured
+     * with this padding in place, so it must be re-applied to a freshly inflated TextView
+     * (after PIP exit or overlay recreation) before restoring a position - otherwise
+     * ScrollView clamps the restored position against the unpadded (shorter) content.
      */
-    private fun startScrolling() {
+    private fun applyScrollPadding() {
         val scroll = scrollView ?: return
         val textView = scriptTextView ?: return
 
@@ -1106,14 +1113,23 @@ class TeleprompterOverlayService : LifecycleService() {
         textView.ellipsize = null
 
         val scrollViewHeight = scroll.height
-
-        // Add TOP and BOTTOM padding so text starts at bottom and can scroll all the way to top
         textView.setPadding(
             textView.paddingLeft,
-            scrollViewHeight, // Add top padding equal to scroll view height (text starts at bottom)
+            scrollViewHeight,
             textView.paddingRight,
-            scrollViewHeight  // Add bottom padding equal to scroll view height (text can reach top)
+            scrollViewHeight
         )
+    }
+
+    /**
+     * Start auto-scrolling with the Choreographer ticker
+     */
+    private fun startScrolling() {
+        val scroll = scrollView ?: return
+        val textView = scriptTextView ?: return
+
+        applyScrollPadding()
+        val scrollViewHeight = scroll.height
 
         // Wait for layout to be measured
         textView.post {
@@ -1632,10 +1648,14 @@ class TeleprompterOverlayService : LifecycleService() {
             Html.fromHtml(htmlContent)
         }
 
-        // Restore scroll position after content is set
+        // Restore scroll position after content is set, re-applying the scroll
+        // padding the saved position was measured with
         scrollView?.post {
-            scrollView?.scrollTo(0, savedScrollPosition)
-            Log.d("TeleprompterService", "Restored scroll position: $savedScrollPosition")
+            applyScrollPadding()
+            scrollView?.doOnLayout {
+                scrollView?.scrollTo(0, savedScrollPosition)
+                Log.d("TeleprompterService", "Restored scroll position: $savedScrollPosition")
+            }
         }
 
         Log.d("TeleprompterService", "Exited PIP mode")
