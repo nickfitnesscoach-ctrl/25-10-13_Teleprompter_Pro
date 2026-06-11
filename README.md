@@ -82,11 +82,12 @@ Overlay автоматически адаптируется при поворо�
 
 ### Ключевые компоненты:
 
-- `TeleprompterOverlayService.kt` - сердце overlay-функциональности
-- `ScrollController.kt` - управление автопрокруткой
-- `OverlayController.kt` - управление WindowManager
+- `TeleprompterOverlayService.kt` - сердце overlay-функциональности: WindowManager-overlay, автопрокрутка, PIP-режим
 - `MainActivity.kt` - главный экран со списком сценариев
 - `ScriptEditorActivity.kt` - редактор текстов
+- `PermissionsManager.kt` - проверка и запрос разрешений
+- `OverlayPreferences.kt` - сохранение настроек overlay (DataStore)
+- `AppDatabase.kt` / `ScriptDao.kt` - хранилище сценариев (Room)
 
 ### XML Layouts:
 
