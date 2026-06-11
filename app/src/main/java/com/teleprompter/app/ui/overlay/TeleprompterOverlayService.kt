@@ -2,7 +2,6 @@ package com.teleprompter.app.ui.overlay
 
 import android.annotation.SuppressLint
 import android.Manifest
-import android.animation.ValueAnimator
 import android.app.Notification
 import android.app.NotificationChannel
 import android.app.NotificationManager
@@ -17,6 +16,7 @@ import android.os.IBinder
 import android.os.Looper
 import android.text.Html
 import android.util.Log
+import android.view.Choreographer
 import android.view.Gravity
 import android.view.LayoutInflater
 import android.view.MotionEvent
@@ -25,7 +25,6 @@ import android.view.ScaleGestureDetector
 import android.view.Surface
 import android.view.View
 import android.view.WindowManager
-import android.view.animation.LinearInterpolator
 import android.widget.ImageButton
 import android.widget.ImageView
 import android.widget.ScrollView
@@ -89,20 +88,52 @@ class TeleprompterOverlayService : LifecycleService() {
     private val opacityPanelHandler = Handler(Looper.getMainLooper())
     private var opacityPanelHideRunnable: Runnable? = null
 
-    // Scroll animation
-    private var scrollAnimator: ValueAnimator? = null
+    // Scroll engine: Choreographer-driven ticker reads scrollSpeed every frame,
+    // so speed changes apply instantly without restarting the animation
     private var isScrolling = false
-    private var scrollSpeed = 50 // Speed level: 1 = slowest, 500 = fastest
+    private var scrollSpeed = 50 // Speed level in px/sec: 1 = slowest, 500 = fastest
+    private var scrollPosF = 0f // Sub-pixel scroll position accumulator
+    private var lastFrameTimeNanos = 0L
 
-    // Animation duration bounds (milliseconds)
-    private val MIN_ANIMATION_DURATION = 1000L // 1 second minimum
-    private val MAX_ANIMATION_DURATION = 300000L // 5 minutes maximum
+    private val scrollFrameCallback = object : Choreographer.FrameCallback {
+        override fun doFrame(frameTimeNanos: Long) {
+            if (!isScrolling) return
+
+            val scroll = scrollView ?: run {
+                stopScrolling()
+                return
+            }
+
+            val maxScroll = ((scroll.getChildAt(0)?.height ?: 0) - scroll.height).coerceAtLeast(0)
+            if (maxScroll <= 0) {
+                // Layout not measured yet - wait for the next frame
+                lastFrameTimeNanos = frameTimeNanos
+                Choreographer.getInstance().postFrameCallback(this)
+                return
+            }
+
+            if (lastFrameTimeNanos != 0L) {
+                // Cap delta at 100ms so a frozen frame doesn't cause a jump
+                val dtSec = ((frameTimeNanos - lastFrameTimeNanos) / 1e9f).coerceAtMost(0.1f)
+                scrollPosF += scrollSpeed * dtSec
+
+                if (scrollPosF >= maxScroll) {
+                    scroll.scrollTo(0, maxScroll)
+                    onScrollFinished()
+                    return
+                }
+                scroll.scrollTo(0, scrollPosF.toInt())
+            }
+
+            lastFrameTimeNanos = frameTimeNanos
+            Choreographer.getInstance().postFrameCallback(this)
+        }
+    }
 
     // Speed control with hold functionality
     private val speedChangeHandler = Handler(Looper.getMainLooper())
     private var speedChangeRunnable: Runnable? = null
     private var isHoldingButton = false
-    private var isChangingSpeed = false // Prevent race conditions during speed changes
 
     // UI components
     private var scriptTextView: TextView? = null
@@ -1064,7 +1095,7 @@ class TeleprompterOverlayService : LifecycleService() {
     }
 
     /**
-     * Start auto-scrolling with ValueAnimator
+     * Start auto-scrolling with the Choreographer ticker
      */
     private fun startScrolling() {
         val scroll = scrollView ?: return
@@ -1104,154 +1135,61 @@ class TeleprompterOverlayService : LifecycleService() {
                 return@post
             }
 
-            val currentY = scroll.scrollY
+            var startY = scroll.scrollY
 
-            // Always start from position 0 (text at bottom of screen) and scroll to maxScroll (text moves up)
-            if (currentY == 0) {
-                Log.d("TeleprompterService", "Starting teleprompter - text will scroll from bottom to top")
-            }
-
-            // Scroll from current position to maxScroll (text moves upward)
-            val remainingDistance = maxScroll - currentY
-
-            if (remainingDistance <= 0) {
-                // Restart from beginning instead of showing error message
+            // Already at the end - restart from the beginning
+            if (maxScroll - startY <= 0) {
                 scroll.scrollTo(0, 0)
-                startScrolling()
-                // Update play button icon to show pause state since we're scrolling
-                overlayView?.let { view ->
-                    view.findViewById<ImageButton>(R.id.btnPlayPause)
-                        ?.setImageResource(android.R.drawable.ic_media_pause)
-                }
-                return@post
+                startY = 0
             }
 
-            val duration = (remainingDistance * 1000 / scrollSpeed).toLong()
-                .coerceIn(MIN_ANIMATION_DURATION, MAX_ANIMATION_DURATION)
+            Log.d("TeleprompterService", "Scrolling from $startY to $maxScroll at $scrollSpeed px/sec")
 
-            Log.d("TeleprompterService", "Scrolling from $currentY to $maxScroll, duration=$duration ms")
-
-            scrollAnimator = ValueAnimator.ofInt(currentY, maxScroll).apply {
-                this.duration = duration
-                interpolator = LinearInterpolator()
-
-                addUpdateListener { animator ->
-                    if (isScrolling) {
-                        val value = animator.animatedValue as Int
-                        scroll.scrollTo(0, value)
-                    }
-                }
-
-                start()
-            }
-
+            scrollPosF = startY.toFloat()
+            lastFrameTimeNanos = 0L
             isScrolling = true
+            Choreographer.getInstance().removeFrameCallback(scrollFrameCallback)
+            Choreographer.getInstance().postFrameCallback(scrollFrameCallback)
         }
     }
 
     /**
-     * Helper function to start scrolling with specific distance
+     * Called by the ticker when scrolling reaches the end of the text
      */
-    private fun startScrollingWithDistance(scroll: ScrollView, fromY: Int, toY: Int) {
-        val duration = ((toY - fromY) * 1000 / scrollSpeed).toLong()
-            .coerceIn(MIN_ANIMATION_DURATION, MAX_ANIMATION_DURATION)
-
-        Log.d("TeleprompterService", "Scrolling from $fromY to $toY, duration=$duration ms")
-
-        scrollAnimator = ValueAnimator.ofInt(fromY, toY).apply {
-            this.duration = duration
-            interpolator = LinearInterpolator()
-
-            addUpdateListener { animator ->
-                if (isScrolling) {
-                    val value = animator.animatedValue as Int
-                    scroll.scrollTo(0, value)
-                }
-            }
-
-            start()
-        }
-
-        isScrolling = true
+    private fun onScrollFinished() {
+        isScrolling = false
+        lastFrameTimeNanos = 0L
+        overlayView?.findViewById<ImageButton>(R.id.btnPlayPause)
+            ?.setImageResource(R.drawable.ic_play)
+        overlayView?.findViewById<ImageButton>(R.id.btnPlayPauseTop)
+            ?.setImageResource(R.drawable.ic_play)
     }
 
     /**
      * Stop auto-scrolling (pause)
      */
     private fun stopScrolling() {
-        scrollAnimator?.cancel()
-        scrollAnimator = null
+        Choreographer.getInstance().removeFrameCallback(scrollFrameCallback)
+        lastFrameTimeNanos = 0L
         isScrolling = false
     }
 
     /**
      * Increase scroll speed (make it faster)
+     * The ticker reads scrollSpeed every frame, so the change applies instantly
      */
     private fun increaseSpeed() {
-        // Prevent race conditions during speed changes
-        if (isChangingSpeed) return
-        isChangingSpeed = true
-
-        try {
-            // Higher speed number = faster
-            // Increase by 1 for very smooth increment
-            scrollSpeed = (scrollSpeed + 1).coerceAtMost(500)
-            updateSpeedIndicator()
-
-            // Restart scrolling with new speed if currently scrolling
-            if (isScrolling) {
-                stopScrolling()
-                // Add small delay to ensure animator is fully cancelled before restarting
-                Handler(Looper.getMainLooper()).postDelayed({
-                    startScrolling()
-                    // Update play/pause button icon only if overlayView is still available
-                    overlayView?.let { view ->
-                        view.findViewById<ImageButton>(R.id.btnPlayPause)
-                            ?.setImageResource(android.R.drawable.ic_media_pause)
-                    }
-                }, 50) // 50ms delay to ensure smooth transition
-            }
-        } finally {
-            // Delay clearing the flag to prevent rapid successive calls
-            Handler(Looper.getMainLooper()).postDelayed({
-                isChangingSpeed = false
-            }, 100)
-        }
+        scrollSpeed = (scrollSpeed + 1).coerceAtMost(500)
+        updateSpeedIndicator()
     }
 
     /**
      * Decrease scroll speed (make it slower)
+     * The ticker reads scrollSpeed every frame, so the change applies instantly
      */
     private fun decreaseSpeed() {
-        // Prevent race conditions during speed changes
-        if (isChangingSpeed) return
-        isChangingSpeed = true
-
-        try {
-            // Lower speed number = slower
-            // Decrease by 1 for very smooth increment
-            scrollSpeed = (scrollSpeed - 1).coerceAtLeast(1)
-            updateSpeedIndicator()
-
-            // Restart scrolling with new speed if currently scrolling
-            if (isScrolling) {
-                stopScrolling()
-                // Add small delay to ensure animator is fully cancelled before restarting
-                Handler(Looper.getMainLooper()).postDelayed({
-                    startScrolling()
-                    // Update play/pause button icon only if overlayView is still available
-                    overlayView?.let { view ->
-                        view.findViewById<ImageButton>(R.id.btnPlayPause)
-                            ?.setImageResource(android.R.drawable.ic_media_pause)
-                    }
-                }, 50) // 50ms delay to ensure smooth transition
-            }
-        } finally {
-            // Delay clearing the flag to prevent rapid successive calls
-            Handler(Looper.getMainLooper()).postDelayed({
-                isChangingSpeed = false
-            }, 100)
-        }
+        scrollSpeed = (scrollSpeed - 1).coerceAtLeast(1)
+        updateSpeedIndicator()
     }
 
     /**
